@@ -52,6 +52,8 @@
     #hi-val      { color: #fff; text-shadow: 0 0 6px #fff; }
     #lives-label { color: #0f0; text-shadow: 0 0 8px #0f0; }
     #lives-val   { color: #fff; text-shadow: 0 0 6px #fff; }
+    #tok-label   { color: #fa0; text-shadow: 0 0 8px #fa0; }
+    #tok-val     { color: #fff; text-shadow: 0 0 6px #fff; }
 
     #gameCanvas {
       display: block;
@@ -61,6 +63,7 @@
     }
 
     #footer {
+      flex-wrap: wrap; gap: 4px;
       width: 800px;
       padding: 6px 0;
       display: flex;
@@ -133,6 +136,38 @@
     }
     #mute-btn:hover { color: #0ff; border-color: #0ff; }
 
+    #overlay { overflow: hidden; }
+    #update-banner {
+      display: none; position: fixed; top: 0; left: 50%; transform: translateX(-50%);
+      z-index: 100; background: #ff0; color: #000; font-size: 10px; padding: 8px 14px;
+      cursor: pointer; box-shadow: 0 0 16px #ff0; animation: blink 1s step-end infinite;
+    }
+    .btns { display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; justify-content: center; }
+    .btn {
+      font-family: inherit; font-size: 10px; color: #0f0; background: #000;
+      border: 2px solid #0f0; padding: 8px 12px; cursor: pointer; text-shadow: 0 0 6px #0f0;
+    }
+    .btn:hover:not(:disabled) { background: #0f0; color: #000; text-shadow: none; }
+    .btn.alt { color: #0ff; border-color: #0ff; text-shadow: 0 0 6px #0ff; }
+    .btn.alt:hover { background: #0ff; color: #000; }
+    .btn.small { font-size: 9px; padding: 4px 8px; color: #fa0; border-color: #fa0; min-width: 70px; text-shadow: none; }
+    .btn.small:hover:not(:disabled) { background: #fa0; color: #000; }
+    .btn:disabled { opacity: .35; cursor: not-allowed; }
+    .feat { font-size: 9px; color: #0f0; text-shadow: 0 0 6px #0f0; margin: 5px 0; }
+    .hs-title { font-size: 10px; color: #f0f; text-shadow: 0 0 6px #f0f; margin: 12px 0 6px; }
+    .board { width: 340px; }
+    .hs-row { display: grid; grid-template-columns: 30px 1fr 90px 40px; font-size: 9px; color: #0ff; margin: 3px 0; text-align: left; }
+    .hs-row span:nth-child(3), .hs-row span:nth-child(4) { text-align: right; }
+    .hs-row.me { color: #ff0; text-shadow: 0 0 8px #ff0; }
+    .ws { width: 640px; }
+    .ws-head { font-size: 9px; color: #f0f; margin: 10px 0 4px; text-align: left; }
+    .ws-row { display: grid; grid-template-columns: 110px 1fr 100px 90px; align-items: center; font-size: 9px; margin: 4px 0; text-align: left; }
+    .ws-name { color: #0ff; } .ws-desc { color: #888; } .ws-pips { color: #fa0; }
+    .maxed { color: #0f0; text-align: center; }
+    #name-in {
+      font-family: inherit; font-size: 16px; text-transform: uppercase; text-align: center;
+      width: 220px; background: #000; color: #ff0; border: 2px solid #ff0; padding: 8px; outline: none;
+    }
     @keyframes blink { 50% { opacity: 0; } }
     @keyframes rainbow {
       0%   { color: #f00; text-shadow: 0 0 12px #f00; }
@@ -146,6 +181,7 @@
   </style>
 </head>
 <body>
+  <div id="update-banner" title="Reload to update"></div>
   <canvas id="starfield"></canvas>
 
   <div id="ui">
@@ -153,6 +189,7 @@
       <span><span id="score-label">SCORE </span><span id="score-val">0</span></span>
       <span><span id="level-label">LEVEL </span><span id="level-val">1</span></span>
       <span><span id="hi-label">HI-SCORE </span><span id="hi-val">0</span></span>
+      <span><span id="tok-label">◆ </span><span id="tok-val">0</span></span>
       <span><span id="lives-label">LIVES </span><span id="lives-val">♥♥♥</span></span>
     </div>
 
@@ -163,11 +200,11 @@
     </div>
 
     <div id="footer">
-      <span>← → MOVE &nbsp; SPACE FIRE &nbsp; P PAUSE</span>
-      <span>© 1978 TAITO / TRIBUTE 2024</span>
+      <span>MOUSE/←→ MOVE · CLICK/SPACE FIRE · R-CLICK/1-4 WEAPON · W WORKSHOP · P PAUSE</span>
+      <span id="ver">v1.1.0</span>
     </div>
   </div>
 
-  <script src="game.js?v=2"></script>
+  <script src="game.js?v=1.1.0"></script>
 </body>
 </html>
