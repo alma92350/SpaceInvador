@@ -283,7 +283,89 @@ const LEVEL_COLORS = [
 // ── Game state ─────────────────────────────────
 let gameState = 'title'; // title | playing | paused | dead | levelup | gameover | victory
 let score = 0;
-let hiScore = parseInt(localStorage.getItem('si_hi') || '0');
+// ── Version / persistence (browser localStorage) ──
+// Bump VERSION here, in version.json, and in the ?v= on game.js in index.html on every release.
+const VERSION = '1.1.0';
+const SAVE_KEY = 'si_save_v1';     // tokens, upgrades, unlocked weapons, selected weapon
+const SCORES_KEY = 'si_scores_v1'; // high-score board (top 10)
+
+function loadSave() {
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; } catch (e) {}
+  s.tokens = s.tokens | 0;
+  s.up = s.up || {};
+  if (!Array.isArray(s.weapons) || s.weapons.length !== 4) s.weapons = [true, false, false, false];
+  s.weapons[0] = true;
+  s.sel = s.sel | 0;
+  return s;
+}
+let save = loadSave();
+function persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+function upLvl(id) { return save.up[id] | 0; }
+
+function loadScores() {
+  try {
+    const a = JSON.parse(localStorage.getItem(SCORES_KEY));
+    if (Array.isArray(a)) return a.filter(s => s && typeof s.score === 'number').slice(0, 10);
+  } catch (e) {}
+  return [];
+}
+let scores = loadScores();
+function addScore(name, sc, lvl) {
+  const entry = { name, score: sc, level: lvl, date: Date.now() };
+  scores.push(entry);
+  scores.sort((a, b) => b.score - a.score);
+  scores = scores.slice(0, 10);
+  try { localStorage.setItem(SCORES_KEY, JSON.stringify(scores)); } catch (e) {}
+  return entry;
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+let hiScore = scores.length ? scores[0].score : parseInt(localStorage.getItem('si_hi') || '0');
+let weaponIdx = save.weapons[save.sel] ? save.sel : 0;
+let runTokens = 0, levelBonus = 0, shieldCharges = 0;
+let mouseX = null, mouseActive = false, mouseFire = false;
+const TOKEN_VALUE = [1, 2, 3];
+
+function earn(n) { save.tokens += n; runTokens += n; persist(); updateHUD(); }
+
+// ── Weapons ────────────────────────────────────
+const WEAPONS = [
+  { name:'BLASTER', color:'#ff0', cd:1,   speed:10, count:1, w:3, h:10 },
+  { name:'SPREAD',  color:'#fa0', cd:1.5, speed:9,  count:3, w:3, h:8, spread:0.22 },
+  { name:'LASER',   color:'#0ff', cd:0.7, speed:16, count:1, w:3, h:22, pierce:true, capBonus:2 },
+  { name:'PLASMA',  color:'#f0f', cd:3,   speed:7,  count:1, w:9, h:9, splash:55, cap:2 },
+];
+const WEAPON_COST = [0, 80, 150, 250];
+const WEAPON_INFO = ['STANDARD SHOT', '3-WAY FAN', 'PIERCING BEAM', 'AREA BLAST'];
+
+function selectWeapon(i) {
+  if (!save.weapons[i]) return;
+  weaponIdx = i; save.sel = i; persist();
+}
+function cycleWeapon(dir = 1) {
+  const n = WEAPONS.length;
+  for (let k = 1; k <= n; k++) {
+    const i = (weaponIdx + dir * k + n * 4) % n;
+    if (save.weapons[i]) { selectWeapon(i); beep(600 + i * 150, 'square', 0.05, 0.15); return; }
+  }
+}
+function weaponSound(i) {
+  if (i === 2) beep(1400, 'sawtooth', 0.07, 0.12);
+  else if (i === 3) { beep(120, 'sine', 0.3, 0.35); beep(240, 'triangle', 0.2, 0.2); }
+  else shootSound();
+}
+
+// ── Workshop upgrades ──────────────────────────
+const UPGRADES = [
+  { id:'engine', name:'ENGINE',   desc:'FASTER SHIP',            max:5, cost:l => 15 + l * 15 },
+  { id:'rate',   name:'FIRE RATE',desc:'SHOOT FASTER',           max:5, cost:l => 20 + l * 20 },
+  { id:'ammo',   name:'MAGAZINE', desc:'+1 SHOT ON SCREEN',      max:4, cost:l => 20 + l * 20 },
+  { id:'shield', name:'SHIELD',   desc:'+1 SHIELD CHARGE/LEVEL', max:3, cost:l => 40 + l * 40 },
+  { id:'hull',   name:'HULL',     desc:'+1 STARTING LIFE',       max:3, cost:l => 60 + l * 60 },
+];
 let lives = 3;
 let level = 1;
 let frame = 0;
@@ -329,39 +411,87 @@ let flashColor = '#fff';
 // ── Keys ──────────────────────────────────────
 const keys = {};
 document.addEventListener('keydown', e => {
+  if (e.target && e.target.tagName === 'INPUT') {
+    if (e.code === 'Enter' && gameState === 'entry') submitName();
+    return;
+  }
   keys[e.code] = true;
-  if (e.code === 'Space') e.preventDefault();
-  if (e.code === 'KeyP' && gameState === 'playing') { gameState = 'paused'; showPause(); }
-  else if (e.code === 'KeyP' && gameState === 'paused') { gameState = 'playing'; hidePause(); }
-  if ((e.code === 'Space' || e.code === 'Enter') && gameState === 'title') startGame();
-  if ((e.code === 'Space' || e.code === 'Enter') && gameState === 'gameover') showTitle();
-  if ((e.code === 'Space' || e.code === 'Enter') && gameState === 'victory') showTitle();
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+  const go = e.code === 'Space' || e.code === 'Enter';
+
+  if (e.code === 'KeyP' && gameState === 'playing') { gameState = 'paused'; showPause(); return; }
+  if (e.code === 'KeyP' && gameState === 'paused')  { gameState = 'playing'; hidePause(); return; }
+
+  switch (gameState) {
+    case 'title':    if (go) startGame(); else if (e.code === 'KeyW') showWorkshop('title'); break;
+    case 'levelup':  if (go) nextLevel(); else if (e.code === 'KeyW') showWorkshop('levelup'); break;
+    case 'workshop': if (go || e.code === 'Escape') closeWorkshop(); break;
+    case 'victory':  if (go) finishRun(true); break;
+    case 'results':
+      if (go) startGame();
+      else if (e.code === 'KeyW') showWorkshop('results');
+      else if (e.code === 'Escape') showTitle();
+      break;
+    case 'playing': {
+      const m = /^Digit([1-4])$/.exec(e.code);
+      if (m) selectWeapon(+m[1] - 1);
+      else if (e.code === 'KeyQ') cycleWeapon(-1);
+      else if (e.code === 'KeyE') cycleWeapon(1);
+    }
+  }
 });
 document.addEventListener('keyup', e => { keys[e.code] = false; });
 
+// ── Mouse: move = steer, left = fire, right = next weapon ──
+const wrap = canvas.parentElement;
+document.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) * (W / r.width);
+  mouseActive = true;
+});
+wrap.addEventListener('mousedown', e => {
+  if (e.target.closest('button, input')) return;
+  if (e.button === 0) mouseFire = true;
+  if (e.button === 2 && gameState === 'playing') cycleWeapon(1);
+});
+document.addEventListener('mouseup', e => { if (e.button === 0) mouseFire = false; });
+window.addEventListener('blur', () => { mouseFire = false; });
+wrap.addEventListener('contextmenu', e => e.preventDefault());
+wrap.addEventListener('wheel', e => {
+  if (gameState === 'playing') { cycleWeapon(e.deltaY > 0 ? 1 : -1); e.preventDefault(); }
+}, { passive: false });
+
 // ── Overlay helpers ────────────────────────────
-function showOverlay(html) { overlay.innerHTML = html; overlay.style.display = 'flex'; }
-function hideOverlay()     { overlay.style.display = 'none'; }
+function showOverlay(html) {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  overlay.innerHTML = html;
+  overlay.style.display = 'flex';
+}
+function hideOverlay() { overlay.style.display = 'none'; }
+
+function boardHTML(n, hl) {
+  if (!scores.length) return '<p style="color:#555">NO SCORES YET</p>';
+  return '<div class="board">' + scores.slice(0, n).map((s, i) =>
+    `<div class="hs-row${s === hl ? ' me' : ''}"><span>${i + 1}.</span><span>${esc(s.name)}</span><span>${s.score}</span><span>L${s.level}</span></div>`
+  ).join('') + '</div>';
+}
 
 function showTitle() {
   gameState = 'title';
   startMelody();
   showOverlay(`
     <h1>SPACE INVADERS</h1>
-    <h2>— 80s TRIBUTE EDITION —</h2>
-    <div style="margin:16px 0;font-size:9px;color:#0f0;text-shadow:0 0 6px #0f0;line-height:2.2">
-      <div>▸ 10+ LEVELS OF INCREASING TERROR</div>
-      <div>▸ PROCEDURAL SOUND ENGINE</div>
-      <div>▸ RETRO PIXEL ALIENS</div>
-      <div>▸ UFO BONUS SHIPS</div>
+    <h2 style="margin-bottom:12px">— 80s TRIBUTE EDITION —</h2>
+    <div class="feat">▸ 12 LEVELS ▸ 4 WEAPONS ▸ WORKSHOP UPGRADES</div>
+    <div class="feat" style="color:#666">CRAB 10 · SQUID 20 · BUG 30 · UFO 50–300</div>
+    <div class="hs-title">HIGH SCORES</div>
+    ${boardHTML(5)}
+    <div class="btns">
+      <button class="btn" onclick="startGame()">START (SPACE)</button>
+      <button class="btn alt" onclick="showWorkshop('title')">WORKSHOP (W) ◆ ${save.tokens}</button>
     </div>
-    <div style="font-size:9px;color:#f0f;text-shadow:0 0 6px #f0f;margin:6px 0">SCORE TABLE</div>
-    <div class="score-board">▸ CRAB  = 10 PTS</div>
-    <div class="score-board">▸ SQUID = 20 PTS</div>
-    <div class="score-board">▸ BUG   = 30 PTS</div>
-    <div class="score-board">▸ UFO   = 50–300 PTS</div>
-    <p class="blink">PRESS SPACE / ENTER TO START</p>
-    <p style="margin-top:16px;font-size:8px;color:#444">← → MOVE &nbsp; SPACE FIRE &nbsp; P PAUSE</p>
+    <p style="margin-top:10px;font-size:8px;color:#666;line-height:1.9">MOUSE / ← → MOVE · LEFT CLICK / SPACE FIRE<br>RIGHT CLICK / WHEEL / 1-4 WEAPON · P PAUSE</p>
+    <p style="font-size:8px;color:#444">v${VERSION}</p>
   `);
 }
 
@@ -370,64 +500,139 @@ function showPause() {
 }
 function hidePause() { hideOverlay(); }
 
-function showLevelUp() {
+function showLevelUp(silent) {
   gameState = 'levelup';
-  levelUpSound();
+  if (!silent) levelUpSound();
   showOverlay(`
-    <h2>LEVEL ${level} CLEAR!</h2>
-    <p style="color:#ff0;text-shadow:0 0 8px #ff0;font-size:14px;margin:14px 0">RANK: ${LEVELS[Math.min(level-1, LEVELS.length-1)].desc}</p>
+    <h2 style="margin-bottom:12px">LEVEL ${level} CLEAR!</h2>
+    <p style="color:#ff0;text-shadow:0 0 8px #ff0;font-size:14px;margin:10px 0">RANK: ${LEVELS[Math.min(level-1, LEVELS.length-1)].desc}</p>
     <p style="font-size:10px;color:#0f0;margin:6px 0">SCORE: ${score}</p>
-    <p class="blink">PRESS SPACE TO CONTINUE</p>
+    <p style="font-size:10px;color:#fa0;margin:6px 0">+${levelBonus} ◆ BONUS · ${save.tokens} ◆ TOTAL</p>
+    <div class="btns">
+      <button class="btn" onclick="nextLevel()">NEXT LEVEL (SPACE)</button>
+      <button class="btn alt" onclick="showWorkshop('levelup')">WORKSHOP (W)</button>
+    </div>
   `);
-  document.addEventListener('keydown', onLevelContinue, {once:true});
+}
+function nextLevel() { level++; hideOverlay(); initLevel(); }
+
+// ── Workshop ───────────────────────────────────
+let workshopReturn = 'title';
+function showWorkshop(ret) {
+  if (ret) workshopReturn = ret;
+  gameState = 'workshop';
+  renderWorkshop();
+}
+function renderWorkshop() {
+  const rows = UPGRADES.map(u => {
+    const l = upLvl(u.id), maxed = l >= u.max, c = maxed ? 0 : u.cost(l);
+    const btn = maxed ? '<span class="maxed">MAXED</span>'
+      : `<button class="btn small" ${save.tokens < c ? 'disabled' : ''} onclick="buyUpgrade('${u.id}')">${c} ◆</button>`;
+    return `<div class="ws-row"><span class="ws-name">${u.name}</span><span class="ws-desc">${u.desc}</span><span class="ws-pips">${'■'.repeat(l)}${'□'.repeat(u.max - l)}</span>${btn}</div>`;
+  }).join('');
+  const wrows = WEAPONS.slice(1).map((w, k) => {
+    const i = k + 1, own = save.weapons[i], c = WEAPON_COST[i];
+    const btn = own ? '<span class="maxed">OWNED</span>'
+      : `<button class="btn small" ${save.tokens < c ? 'disabled' : ''} onclick="buyWeapon(${i})">${c} ◆</button>`;
+    return `<div class="ws-row"><span class="ws-name" style="color:${w.color}">${w.name}</span><span class="ws-desc">${WEAPON_INFO[i]}</span><span class="ws-pips"></span>${btn}</div>`;
+  }).join('');
+  showOverlay(`
+    <h2 style="margin-bottom:6px">WORKSHOP</h2>
+    <p style="color:#fa0;font-size:12px;margin:0 0 10px">◆ ${save.tokens} TOKENS</p>
+    <div class="ws"><div class="ws-head">SHIP UPGRADES</div>${rows}<div class="ws-head">WEAPONS</div>${wrows}</div>
+    <div class="btns"><button class="btn" onclick="closeWorkshop()">DONE (SPACE)</button></div>
+  `);
+}
+function buyUpgrade(id) {
+  const u = UPGRADES.find(x => x.id === id), l = upLvl(id);
+  if (!u || l >= u.max) return;
+  const c = u.cost(l);
+  if (save.tokens < c) { beep(120, 'square', 0.15, 0.3); return; }
+  save.tokens -= c; save.up[id] = l + 1; persist();
+  beep(880, 'square', 0.08, 0.25); beep(1320, 'square', 0.1, 0.25, 0.08);
+  updateHUD(); renderWorkshop();
+}
+function buyWeapon(i) {
+  const c = WEAPON_COST[i];
+  if (save.weapons[i] || save.tokens < c) { beep(120, 'square', 0.15, 0.3); return; }
+  save.tokens -= c; save.weapons[i] = true; persist();
+  selectWeapon(i);
+  levelUpSound(); updateHUD(); renderWorkshop();
+}
+function closeWorkshop() {
+  if (workshopReturn === 'levelup') showLevelUp(true);
+  else if (workshopReturn === 'results') showResults(lastEntry);
+  else showTitle();
 }
 
-function onLevelContinue(e) {
-  if (e.code === 'Space' || e.code === 'Enter') {
-    level++;
-    hideOverlay();
-    initLevel();
-  } else {
-    document.addEventListener('keydown', onLevelContinue, {once:true});
-  }
-}
+// ── End of run: game over / victory / high scores ──
+let lastEntry = null, runVictory = false;
 
 function showGameOver() {
   gameState = 'gameover';
   gameOverSound();
   stopMelody();
-  if (score > hiScore) {
-    hiScore = score;
-    localStorage.setItem('si_hi', hiScore);
-  }
   updateHUD();
-  setTimeout(() => {
-    showOverlay(`
-      <h1 style="font-size:22px;color:#f00;text-shadow:0 0 14px #f00">GAME OVER</h1>
-      <p style="font-size:12px;color:#ff0;text-shadow:0 0 8px #ff0;margin:16px 0">FINAL SCORE: ${score}</p>
-      <p style="font-size:10px;color:#0ff;margin:4px 0">HI-SCORE: ${hiScore}</p>
-      <p class="blink" style="margin-top:20px">PRESS SPACE TO PLAY AGAIN</p>
-    `);
-  }, 2000);
+  setTimeout(() => finishRun(false), 2000);
 }
 
 function showVictory() {
   gameState = 'victory';
   stopMelody();
-  if (score > hiScore) {
-    hiScore = score;
-    localStorage.setItem('si_hi', hiScore);
-  }
   updateHUD();
-  // Victory fanfare
-  const notes = [523,659,784,1047,1318,1568,2093];
-  notes.forEach((f,i) => beep(f, 'square', 0.2, 0.35, i*0.15));
+  [523,659,784,1047,1318,1568,2093].forEach((f, i) => beep(f, 'square', 0.2, 0.35, i * 0.15));
   showOverlay(`
     <h1 style="font-size:18px">EARTH IS SAVED!</h1>
     <p style="color:#ff0;text-shadow:0 0 8px #ff0;font-size:12px;margin:16px 0">RANK: COSMIC HERO</p>
     <p style="font-size:10px;color:#0ff;margin:4px 0">FINAL SCORE: ${score}</p>
-    <p style="font-size:10px;color:#0f0;margin:4px 0">HI-SCORE: ${hiScore}</p>
-    <p class="blink" style="margin-top:20px">PRESS SPACE TO PLAY AGAIN</p>
+    <div class="btns"><button class="btn" onclick="finishRun(true)">CONTINUE (SPACE)</button></div>
+  `);
+}
+
+function finishRun(victory) {
+  runVictory = victory;
+  lastEntry = null;
+  const qualifies = score > 0 && (scores.length < 10 || score > scores[scores.length - 1].score);
+  if (qualifies) showNameEntry(); else showResults(null);
+}
+
+function showNameEntry() {
+  gameState = 'entry';
+  const last = localStorage.getItem('si_name') || '';
+  showOverlay(`
+    <h1 style="font-size:20px;color:${runVictory ? '#0f0' : '#f00'};text-shadow:0 0 12px currentColor;animation:none">${runVictory ? 'EARTH IS SAVED!' : 'GAME OVER'}</h1>
+    <p style="font-size:12px;color:#ff0;margin:14px 0 4px">SCORE: ${score}</p>
+    <p style="font-size:10px;color:#0ff;margin:10px 0">NEW HIGH SCORE! ENTER YOUR NAME</p>
+    <input id="name-in" maxlength="8" value="${esc(last)}" autocomplete="off" spellcheck="false">
+    <div class="btns"><button class="btn" onclick="submitName()">OK (ENTER)</button></div>
+  `);
+  setTimeout(() => { const i = document.getElementById('name-in'); if (i) { i.focus(); i.select(); } }, 50);
+}
+
+function submitName() {
+  if (gameState !== 'entry') return;
+  const i = document.getElementById('name-in');
+  const name = ((i && i.value) || '').toUpperCase().replace(/[^A-Z0-9 _.!-]/g, '').trim().slice(0, 8) || 'PLAYER';
+  try { localStorage.setItem('si_name', name); } catch (e) {}
+  lastEntry = addScore(name, score, level);
+  hiScore = Math.max(hiScore, score);
+  showResults(lastEntry);
+}
+
+function showResults(hl) {
+  gameState = 'results';
+  updateHUD();
+  showOverlay(`
+    <h1 style="font-size:20px;color:${runVictory ? '#0f0' : '#f00'};text-shadow:0 0 12px currentColor;animation:none;margin-bottom:8px">${runVictory ? 'EARTH IS SAVED!' : 'GAME OVER'}</h1>
+    <p style="font-size:11px;color:#ff0;margin:2px 0">SCORE: ${score} · LEVEL ${level}</p>
+    <p style="font-size:10px;color:#fa0;margin:2px 0">+${runTokens} ◆ EARNED · ${save.tokens} ◆ SAVED</p>
+    <div class="hs-title">HIGH SCORES</div>
+    ${boardHTML(10, hl)}
+    <div class="btns">
+      <button class="btn" onclick="startGame()">PLAY AGAIN (SPACE)</button>
+      <button class="btn alt" onclick="showWorkshop('results')">WORKSHOP (W)</button>
+      <button class="btn alt" onclick="showTitle()">TITLE (ESC)</button>
+    </div>
   `);
 }
 
@@ -436,6 +641,7 @@ function updateHUD() {
   document.getElementById('score-val').textContent = score;
   document.getElementById('level-val').textContent = level;
   document.getElementById('hi-val').textContent = Math.max(score, hiScore);
+  document.getElementById('tok-val').textContent = save.tokens;
   document.getElementById('lives-val').textContent = '♥'.repeat(Math.max(0, lives));
 }
 
@@ -463,8 +669,10 @@ function buildShield(cx, y) {
 // ── Init / start ───────────────────────────────
 function startGame() {
   score = 0;
-  lives = 3;
+  lives = 3 + upLvl('hull');
   level = 1;
+  runTokens = 0;
+  if (!save.weapons[weaponIdx]) weaponIdx = 0;
   stopMelody();
   hideOverlay();
   initLevel();
@@ -529,6 +737,7 @@ function initLevel() {
   player.alive = true;
   player.flashTimer = 0;
   shootCooldown = 0;
+  shieldCharges = upLvl('shield');
 
   updateHUD();
 }
@@ -560,18 +769,25 @@ function drawPlayer() {
   ctx.shadowColor = color;
   ctx.shadowBlur = 10;
 
-  // Body
-  ctx.fillRect(x + 5, y + 8, 30, 8);
-  // Cockpit
-  ctx.fillRect(x + 14, y + 3, 12, 8);
+  ctx.fillRect(x + 5, y + 8, 30, 8);      // body
+  ctx.fillRect(x + 14, y + 3, 12, 8);     // cockpit
   ctx.fillRect(x + 17, y,     6,  6);
-  // Cannon
-  ctx.fillRect(x + 18, y - 4, 4, 6);
-  // Left wing
-  ctx.fillRect(x,      y + 10, 10, 4);
-  // Right wing
+  ctx.fillRect(x,      y + 10, 10, 4);    // wings
   ctx.fillRect(x + 30, y + 10, 10, 4);
+  ctx.fillStyle = WEAPONS[weaponIdx].color; // cannon shows current weapon
+  ctx.shadowColor = WEAPONS[weaponIdx].color;
+  ctx.fillRect(x + 18, y - 4, 4, 6);
 
+  if (shieldCharges > 0) {
+    ctx.strokeStyle = '#0ff';
+    ctx.shadowColor = '#0ff';
+    ctx.lineWidth = 1 + shieldCharges * 0.6;
+    ctx.globalAlpha = 0.5 + 0.3 * Math.sin(Date.now() * 0.008);
+    ctx.beginPath();
+    ctx.arc(x + PLAYER_W / 2, y + 8, 30, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
   ctx.shadowBlur = 0;
 }
 
@@ -606,16 +822,17 @@ function drawShields() {
 
 function drawBullets() {
   playerBullets.forEach(b => {
-    ctx.fillStyle = '#ff0';
-    ctx.shadowColor = '#ff0';
-    ctx.shadowBlur = 8;
-    ctx.fillRect(b.x - 1, b.y, 3, 10);
+    const w = WEAPONS[b.wi];
+    ctx.fillStyle = w.color;
+    ctx.shadowColor = w.color;
+    ctx.shadowBlur = w.pierce ? 14 : 8;
+    if (w.splash) { ctx.beginPath(); ctx.arc(b.x, b.y + 4, 5, 0, Math.PI * 2); ctx.fill(); }
+    else ctx.fillRect(b.x - w.w / 2, b.y, w.w, w.h);
   });
   enemyBullets.forEach(b => {
     ctx.fillStyle = '#f0f';
     ctx.shadowColor = '#f0f';
     ctx.shadowBlur = 8;
-    // zigzag bullet
     const zz = Math.sin(b.y * 0.3) * 2;
     ctx.fillRect(b.x + zz - 1, b.y, 3, 8);
   });
@@ -666,12 +883,25 @@ function drawGround() {
 }
 
 function drawHUDCanvas() {
-  // Level name banner
   const cfg = LEVELS[Math.min(level-1, LEVELS.length-1)];
   ctx.font = '9px "Press Start 2P", monospace';
+  // weapon slots
+  ctx.textAlign = 'left';
+  for (let i = 0; i < WEAPONS.length; i++) {
+    ctx.fillStyle = save.weapons[i] ? (i === weaponIdx ? WEAPONS[i].color : '#666') : '#222';
+    ctx.fillText(String(i + 1), 8 + i * 14, H - 4);
+  }
+  ctx.fillStyle = WEAPONS[weaponIdx].color;
+  ctx.fillText(WEAPONS[weaponIdx].name, 74, H - 4);
+  // level banner
   ctx.textAlign = 'center';
   ctx.fillStyle = '#333';
-  ctx.fillText(cfg.desc, W / 2, H - 4);
+  ctx.fillText(cfg.desc, W / 2 + 40, H - 4);
+  // shield + tokens
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#fa0';
+  ctx.fillText('◆ ' + save.tokens, W - 8, H - 4);
+  if (shieldCharges > 0) { ctx.fillStyle = '#0ff'; ctx.fillText('SHIELD ' + shieldCharges, W - 110, H - 4); }
   ctx.textAlign = 'left';
 }
 
@@ -683,23 +913,41 @@ function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
 // ── Update logic ───────────────────────────────
 function updatePlayer(dt) {
   if (!player.alive) return;
-  if (player.flashTimer > 0) { player.flashTimer--; return; }
+  if (player.flashTimer > 0) player.flashTimer--;
 
-  if (keys['ArrowLeft'])  player.x -= PLAYER_SPEED;
-  if (keys['ArrowRight']) player.x += PLAYER_SPEED;
+  const spd = PLAYER_SPEED + upLvl('engine') * 0.8;
+  const left = keys['ArrowLeft'] || keys['KeyA'], right = keys['ArrowRight'] || keys['KeyD'];
+  if (left || right) {
+    mouseActive = false;            // keyboard takes over until the mouse moves again
+    if (left)  player.x -= spd;
+    if (right) player.x += spd;
+  } else if (mouseActive && mouseX !== null) {
+    const d = (mouseX - PLAYER_W / 2) - player.x;
+    const m = spd * 2.5;
+    player.x += Math.max(-m, Math.min(m, d));
+  }
   player.x = Math.max(0, Math.min(W - PLAYER_W, player.x));
 
   if (shootCooldown > 0) shootCooldown--;
-  if ((keys['Space'] || keys['KeyZ']) && shootCooldown <= 0 && playerBullets.length < 3) {
-    playerBullets.push({ x: player.x + PLAYER_W / 2, y: player.y });
-    shootSound();
-    shootCooldown = 10;
+  if (keys['Space'] || keys['KeyZ'] || mouseFire) tryFire();
+}
+
+function tryFire() {
+  const w = WEAPONS[weaponIdx];
+  const cap = w.cap || (3 + upLvl('ammo')) * w.count + (w.capBonus || 0);
+  if (shootCooldown > 0 || playerBullets.length + w.count > cap) return;
+  const cx = player.x + PLAYER_W / 2;
+  for (let i = 0; i < w.count; i++) {
+    const a = w.count > 1 ? (i - (w.count - 1) / 2) * w.spread : 0;
+    playerBullets.push({ x: cx, y: player.y, vx: Math.sin(a) * w.speed, vy: -Math.cos(a) * w.speed, wi: weaponIdx, hit: new Set() });
   }
+  weaponSound(weaponIdx);
+  shootCooldown = Math.max(2, Math.round(10 * w.cd * (1 - 0.1 * upLvl('rate'))));
 }
 
 function updateBullets() {
-  playerBullets = playerBullets.filter(b => b.y > -10);
-  playerBullets.forEach(b => b.y -= PB_SPEED);
+  playerBullets.forEach(b => { b.x += b.vx; b.y += b.vy; });
+  playerBullets = playerBullets.filter(b => !b.dead && b.y > -30 && b.x > -10 && b.x < W + 10);
 
   enemyBullets = enemyBullets.filter(b => b.y < H);
   enemyBullets.forEach(b => b.y += EB_SPEED + (level - 1) * 0.3);
@@ -759,6 +1007,7 @@ function updateAliens() {
   // Check if aliens reach ground
   const lowestAlien = Math.max(...alive.map(a => a.y + AH));
   if (lowestAlien >= H - 40) {
+    lives = 1; // invasion = game over
     loseLife(true);
   }
 }
@@ -779,73 +1028,91 @@ function updateParticles() {
   });
 }
 
+function killAlien(alien) {
+  alien.alive = false;
+  score += alien.pts * level;
+  earn(TOKEN_VALUE[alien.type]);
+  spawnParticles(alien.x + AW/2, alien.y + AH/2, alien.color, 16);
+  enemyHitSound();
+  flashTimer = 5; flashColor = alien.color;
+  updateHUD();
+}
+
+function killUFO() {
+  const bonus = (Math.floor(Math.random() * 6) + 1) * 50;
+  score += bonus * level;
+  earn(10);
+  spawnParticles(ufo.x + 28, 33, '#f00', 20, true);
+  explosionSound(true);
+  showBonusText(ufo.x + 20, 33, `+${bonus*level}`);
+  ufo = null;
+  flashTimer = 10; flashColor = '#f00';
+  updateHUD();
+}
+
+function explodeAt(x, y, r) {
+  spawnParticles(x, y, '#f0f', 30, true);
+  explosionSound();
+  aliens.forEach(a => {
+    if (a.alive && Math.hypot(a.x + AW/2 - x, a.y + AH/2 - y) < r) killAlien(a);
+  });
+  if (ufo && Math.hypot(ufo.x + 28 - x, 33 - y) < r + 20) killUFO();
+}
+
 function checkCollisions() {
-  const cfg = LEVELS[Math.min(level-1, LEVELS.length-1)];
+  // Player bullets
+  playerBullets.forEach(b => {
+    const w = WEAPONS[b.wi];
+    const bx = b.x - w.w / 2, by = b.y;
 
-  // Player bullets vs aliens
-  playerBullets.forEach((b, bi) => {
-    aliens.forEach(alien => {
-      if (!alien.alive) return;
-      if (rectsOverlap(b.x - 1, b.y, 3, 10, alien.x, alien.y, AW, AH)) {
-        alien.alive = false;
-        playerBullets.splice(bi, 1);
-        score += alien.pts * level;
-        spawnParticles(alien.x + AW/2, alien.y + AH/2, alien.color, 16);
-        enemyHitSound();
-        flashTimer = 5; flashColor = alien.color;
-        updateHUD();
+    for (const alien of aliens) {
+      if (!alien.alive || b.hit.has(alien)) continue;
+      if (rectsOverlap(bx, by, w.w, w.h, alien.x, alien.y, AW, AH)) {
+        if (w.splash) { explodeAt(b.x, b.y, w.splash); b.dead = true; break; }
+        killAlien(alien);
+        b.hit.add(alien);
+        if (!w.pierce) { b.dead = true; break; }
       }
-    });
-  });
+    }
+    if (b.dead) return;
 
-  // Player bullets vs UFO
-  if (ufo) {
-    playerBullets.forEach((b, bi) => {
-      if (rectsOverlap(b.x-1, b.y, 3, 10, ufo.x, 22, 56, 22)) {
-        const bonus = (Math.floor(Math.random() * 6) + 1) * 50;
-        score += bonus * level;
-        spawnParticles(ufo.x + 28, 33, '#f00', 20, true);
-        explosionSound(true);
-        showBonusText(ufo.x + 20, 33, `+${bonus*level}`);
-        ufo = null;
-        playerBullets.splice(bi, 1);
-        flashTimer = 10; flashColor = '#f00';
-        updateHUD();
-      }
-    });
-  }
+    if (ufo && rectsOverlap(bx, by, w.w, w.h, ufo.x, 22, 56, 22)) {
+      if (w.splash) { explodeAt(b.x, b.y, w.splash); b.dead = true; return; }
+      killUFO();
+      if (!w.pierce) { b.dead = true; return; }
+    }
 
-  // Player bullets vs shields
-  playerBullets.forEach((b, bi) => {
-    shields.forEach(cell => {
-      if (cell.hp <= 0) return;
-      if (rectsOverlap(b.x-1, b.y, 3, 10, cell.x, cell.y, 8, 8)) {
+    if (w.pierce) return; // lasers pass through your own shields
+    for (const cell of shields) {
+      if (cell.hp <= 0) continue;
+      if (rectsOverlap(bx, by, w.w, w.h, cell.x, cell.y, 8, 8)) {
         cell.hp--;
-        playerBullets.splice(bi, 1);
+        b.dead = true;
         spawnParticles(cell.x + 4, cell.y + 4, '#0f0', 6);
+        if (w.splash) explodeAt(b.x, b.y, w.splash * 0.6);
+        break;
       }
-    });
+    }
   });
+  playerBullets = playerBullets.filter(b => !b.dead);
 
   // Enemy bullets vs shields
-  enemyBullets.forEach((b, bi) => {
-    shields.forEach(cell => {
-      if (cell.hp <= 0) return;
-      if (rectsOverlap(b.x-1, b.y, 3, 8, cell.x, cell.y, 8, 8)) {
-        cell.hp--;
-        enemyBullets.splice(bi, 1);
-      }
-    });
+  enemyBullets = enemyBullets.filter(b => {
+    for (const cell of shields) {
+      if (cell.hp <= 0) continue;
+      if (rectsOverlap(b.x-1, b.y, 3, 8, cell.x, cell.y, 8, 8)) { cell.hp--; return false; }
+    }
+    return true;
   });
 
   // Enemy bullets vs player
   if (player.alive && player.flashTimer === 0) {
-    enemyBullets.forEach((b, bi) => {
-      if (rectsOverlap(b.x-1, b.y, 3, 8, player.x, player.y, PLAYER_W, PLAYER_H)) {
-        enemyBullets.splice(bi, 1);
-        loseLife(false);
-      }
+    let hits = 0;
+    enemyBullets = enemyBullets.filter(b => {
+      if (rectsOverlap(b.x-1, b.y, 3, 8, player.x, player.y, PLAYER_W, PLAYER_H)) { hits++; return false; }
+      return true;
     });
+    for (let i = 0; i < hits && gameState === 'playing'; i++) loseLife(false);
   }
 }
 
@@ -872,6 +1139,14 @@ function drawBonusTexts() {
 
 // ── Lose life ──────────────────────────────────
 function loseLife(instant) {
+  // Shield charge absorbs bullet hits (not alien invasion)
+  if (!instant && shieldCharges > 0) {
+    shieldCharges--;
+    spawnParticles(player.x + PLAYER_W/2, player.y + PLAYER_H/2, '#0ff', 18, true);
+    beep(900, 'sine', 0.2, 0.3); beep(450, 'sine', 0.2, 0.3, 0.08);
+    flashTimer = 10; flashColor = '#0ff';
+    return;
+  }
   spawnParticles(player.x + PLAYER_W/2, player.y + PLAYER_H/2, '#0f0', 24, true);
   playerDeadSound();
   flashTimer = 15; flashColor = '#fff';
@@ -882,27 +1157,20 @@ function loseLife(instant) {
     setTimeout(showGameOver, 1500);
     gameState = 'dead';
   } else {
-    if (instant) {
-      player.x = W/2 - PLAYER_W/2;
-      player.flashTimer = 120;
-      enemyBullets = [];
-    } else {
-      player.flashTimer = 120;
-      enemyBullets = [];
-    }
+    if (instant) player.x = W/2 - PLAYER_W/2;
+    player.flashTimer = 120;
+    enemyBullets = [];
   }
 }
 
 // ── Check level complete ───────────────────────
+// ── Level-clear tokens ─────────────────────────
 function checkLevelComplete() {
   if (aliens.every(a => !a.alive)) {
-    if (level >= LEVELS.length) {
-      setTimeout(showVictory, 800);
-      gameState = 'dead';
-    } else {
-      setTimeout(showLevelUp, 800);
-      gameState = 'dead';
-    }
+    levelBonus = 10 + level * 5;
+    earn(levelBonus);
+    gameState = 'dead';
+    setTimeout(level >= LEVELS.length ? showVictory : showLevelUp, 800);
   }
 }
 
@@ -915,6 +1183,7 @@ function gameLoop(ts) {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
 
+  wrap.style.cursor = gameState === 'playing' ? 'none' : 'default';
   if (gameState === 'playing') {
     updatePlayer(dt);
     updateBullets();
@@ -948,7 +1217,25 @@ function gameLoop(ts) {
 }
 
 // ── Bootstrap ──────────────────────────────────
+// ── Update check ───────────────────────────────
+// Polls version.json; if the deployed version differs, shows a click-to-reload banner.
+function showUpdate(v) {
+  const b = document.getElementById('update-banner');
+  b.textContent = '\u25B2 NEW VERSION ' + v + ' AVAILABLE \u2013 CLICK TO UPDATE';
+  b.style.display = 'block';
+  b.onclick = () => { location.href = location.pathname + '?v=' + encodeURIComponent(v); };
+}
+function checkUpdate() {
+  fetch('version.json?t=' + Date.now(), { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(j => { if (j && j.version && j.version !== VERSION) showUpdate(j.version); })
+    .catch(() => {});
+}
+
 function bootstrap() {
+  checkUpdate();
+  setInterval(checkUpdate, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
   updateHUD();
   showTitle();
   requestAnimationFrame(gameLoop);
